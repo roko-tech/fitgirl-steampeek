@@ -13,14 +13,14 @@ A userscript that adds a compact Steam info card to FitGirl Repacks pages, givin
 - **Price & Savings** — current Steam price, live discount, or “Free to Play”
 - **System Requirements** — minimum/recommended specs in a dedicated tab
 - **DRM & Account Notices** — Denuvo/DRM and third-party-account warnings straight from Steam
-- **Wrong Game? Picker** — an inline picker of Steam search candidates (with thumbnails) to fix resolution in one click, plus a paste-a-URL fallback
+- **Wrong Game? Picker** — an inline picker of Steam search candidates (with thumbnails) to fix resolution in one click, plus a paste-a-URL fallback. Your pick is remembered for that page (it survives Refresh, cache expiry, and script updates); **↺ Auto-detect** in the picker forgets it
 - **Recently Viewed** — a collapsible list of the games you last looked at, served from the local cache
 - **Settings** — a ⚙ panel to toggle sections (compat pills, feature pills, description, PCGamingWiki), pick the default tab/review sort/theme, and start collapsed
 - **Game Info Bar** — price, release date, developer, genres, plus platform / controller / co-op / DLC / maturity signals and a short description
 - **Trailers** — watch Steam trailers in a fullscreen lightbox with HLS streaming support, navigate between trailers with arrow keys
 - **Screenshots** — browse screenshots in a lightbox overlay with keyboard navigation
 - **Accessible Lightboxes** — dialog roles, labelled controls, focus trap/restore, and mobile-friendly touch targets
-- **Most Helpful Reviews** — filter (Positive/Negative) and sort (Helpful/Recent) the review list inline
+- **Most Helpful Reviews** — filter (Positive/Negative) and sort (Helpful/Recent) the review list inline; Steam's review formatting is rendered, with playtime at review and Steam Deck / Early Access / free-copy flags
 - **Smart Caching** — caches Steam data in localStorage (7-day expiry) with automatic quota management
 - **3-Tier URL Resolution** — finds the Steam page via the embedded trailer/asset URL on the FitGirl page, then the Steam Search API by URL slug, then CS.RIN.RU as a last resort
 - **Light & Dark Mode** — auto-detects the page theme (and re-detects when the page toggles theme) and adapts colors
@@ -57,8 +57,10 @@ When you open a game page on FitGirl Repacks, the script:
 1. Locates an anchor inside the post (the CS.RIN.RU discussion link, falling back to the post body)
 2. Resolves the Steam Store URL through a 3-tier chain:
    1. **Page DOM** — extracts the Steam app ID directly from the embedded Steam trailer or screenshot URL that FitGirl hot-links from Steam's CDN (zero network calls)
-   2. **Steam Search** — falls back to the Steam store-search API, using the URL slug as the query and progressively shortening it until the API returns results
+   2. **Steam Search** — falls back to the Steam store-search API, using the URL slug as the query and progressively shortening it until the API returns results; only a confident name match is accepted, otherwise the card offers the picker instead of guessing
    3. **CS.RIN.RU** — last resort, scrapes the linked discussion thread (requires you to be logged in)
+
+   If the result is a DLC or soundtrack, the card shows its base game. Console ports (recompiled/emulated) are not searched, and Updates Digest / Upcoming Repacks posts get no card.
 3. Fetches game details and reviews from the Steam API
 4. Renders a compact card with ratings, game info, and tabbed media panels
 

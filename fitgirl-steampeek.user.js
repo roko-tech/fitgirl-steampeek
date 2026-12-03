@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FitGirl SteamPeek
 // @namespace    https://github.com/roko-tech/fitgirl-steampeek
-// @version      1.16
+// @version      1.17
 // @description  Peek at Steam ratings, trailers, screenshots, and reviews directly on FitGirl pages
 // @author       roko-tech
 // @license      MIT
@@ -27,7 +27,7 @@
     'use strict';
     const CONFIG = {
         // Derived from @version so the cache-key namespace can't drift from the release version.
-        VERSION: (typeof GM_info !== 'undefined' && GM_info.script?.version) || '1.16',
+        VERSION: (typeof GM_info !== 'undefined' && GM_info.script?.version) || '1.17',
         CACHE_PREFIX: 'se8:',
         CACHE_EXPIRY_DAYS: 7,
         MAX_COMMENTS: 15,
@@ -59,25 +59,104 @@
             return /^\/(tag|category|page|author)\//.test(pathname)
                 || new URLSearchParams(search).has('s');
         },
-        norm(s) { return s.toLowerCase().replace(/[^a-z0-9]/g, ''); },
-        // Prefer (a) exact normalized match, (b) item whose name CONTAINS the full
-        // target as a substring (mitigates the wrong-sequel risk when the original
-        // query has been shortened to find any results), (c) first item.
+        // Lowercased words; apostrophes and accents dropped so "Assassin's" / "Ragnarök" match
+        // the slugs "assassins" / "ragnarok".
+        words(s) {
+            // NFD, not NFKD: NFKD turns "™" into "TM", gluing "FC™" into "fctm".
+            return String(s).normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase()
+                .replace(/['’]/g, '').split(/[^a-z0-9]+/).filter(Boolean);
+        },
+        // Trailing slug words that only name an edition, never a different game.
+        EDITION_WORDS: new Set(['edition', 'deluxe', 'ultimate', 'complete', 'goty', 'game', 'of', 'the', 'year',
+            'definitive', 'gold', 'premium', 'collectors', 'digital', 'enhanced', 'special', 'standard',
+            'extended', 'directors', 'cut', 'bundle', 'remastered', 'pack']),
+        // How surely a search hit is the post's game: 3 same name, 2 same name as the title's
+        // core (an edition/version tail dropped), 1 the hit's name is the core plus edition words
+        // only, 0 no match (a hit merely CONTAINING the title is usually a DLC or another game).
+        matchScore(name, title) {
+            const t = this.words(title), n = this.words(name);
+            if (!t.length || !n.length) return 0;
+            if (n.join('') === t.join('')) return 3;
+            // Shortest core left after dropping a tail of edition words, optionally ending in a
+            // version ("… game of the year edition", "… v1 0"); the core must keep a real word.
+            let core = t;
+            for (let k = t.length - 1; k >= 1; k--) {
+                const tail = t.slice(k), i = tail.findIndex(w => !this.EDITION_WORDS.has(w));
+                const droppable = i === -1 || /^v\d|^build$/.test(tail[i]);
+                if (droppable && t.slice(0, k).some(w => !this.EDITION_WORDS.has(w))) core = t.slice(0, k);
+            }
+            if (core !== t && n.join('') === core.join('')) return 2;
+            // "Hades" must not become "Hades II", nor "Dying Light" "Dying Light: The Beast".
+            return core.every((w, i) => n[i] === w)
+                && n.slice(core.length).every(w => this.EDITION_WORDS.has(w)) ? 1 : 0;
+        },
+        // Only a confident hit, else null: for games not on Steam the fuzzy search returns
+        // look-alike DLC, and no card (plus the picker) beats a confidently wrong one.
         pickSearchResult(items, title) {
-            if (!items?.length) return null;
-            const target   = this.norm(title);
-            const exact    = items.find(i => this.norm(i.name) === target);
-            const contains = !exact && items.find(i => this.norm(i.name).includes(target));
-            return exact || contains || items[0];
+            let best = null, bestScore = 0;
+            for (const it of items || []) {
+                const s = this.matchScore(it.name, title);
+                if (s > bestScore || (s && s === bestScore && it.name.length < best.name.length)) { best = it; bestScore = s; }
+            }
+            return best;
+        },
+        // Console recompiles/emulated releases are not on Steam.
+        isConsolePort(postTitle) {
+            return /\b(recompiled?|emulated|emulators?)\b/i.test(postTitle || '');
+        },
+        // Digest/upcoming posts list many games; resolving one Steam game for them is noise.
+        isNonGamePost(pathname, articleClass) {
+            return /\bcategory-updates-digest\b/.test(articleClass || '')
+                || /^\/(upcoming-repacks|updates-digest)/.test(pathname);
         },
         appIdFromManualValue(value) {
             const m = String(value).match(/\/app\/(\d+)/) || String(value).trim().match(/^(\d+)$/);
             return m ? m[1] : null;
         }
     };
+    // ==================== FORMATTING (pure, testable) ====================
+    const BB_TAG = /\[\/?(?:h[1-6]|b|i|u|s|strike|spoiler|noparse|hr|url|list|olist|quote|code|table|tr|th|td|img|previewyoutube)(?:=[^\]]*)?\]/gi;
+    const Fmt = {
+        // Attribute-safe: quotes are escaped too, so values may sit inside "..." attributes.
+        escHtml(s) {
+            if (!s) return '';
+            return String(s).replace(/[&<>"']/g, c => (
+                { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
+            ));
+        },
+        STARS: {
+            'Overwhelmingly Positive': '★★★★★',
+            'Very Positive':           '★★★★½',
+            'Positive':                '★★★★☆',
+            'Mostly Positive':         '★★★½☆',
+            'Mixed':                   '★★★☆☆',
+            'Mostly Negative':         '★★☆☆☆',
+            'Negative':                '★½☆☆☆',
+            'Very Negative':           '★☆☆☆☆',
+            'Overwhelmingly Negative': '☆☆☆☆☆'
+        },
+        // Exact lookup: substring matching made "Mostly Positive" hit "Positive" first.
+        ratingStars(desc) { return this.STARS[String(desc || '').trim()] || '☆☆☆☆☆'; },
+        // Steam review BBCode → one-line plain text (collapsed previews; spoilers stay hidden).
+        bbcodeToText(s) {
+            return String(s || '').replace(/\[spoiler\][\s\S]*?\[\/spoiler\]/gi, ' (spoiler) ').replace(/\[\*\]/g, ' • ').replace(BB_TAG, ' ').replace(/\s+/g, ' ').trim();
+        },
+        // Steam review BBCode → safe HTML subset (expanded view; shown with white-space:pre-line).
+        // Escapes first, then only emits fixed tags, so review text can't inject markup.
+        bbcodeToHtml(s) {
+            return this.escHtml(String(s || '').trim())
+                .replace(/\[(b|i|u|s)\]/gi, (_, t) => `<${t.toLowerCase()}>`).replace(/\[\/(b|i|u|s)\]/gi, (_, t) => `</${t.toLowerCase()}>`)
+                .replace(/\[strike\]/gi, '<s>').replace(/\[\/strike\]/gi, '</s>')
+                .replace(/\[h[1-6]\]/gi, '<b>').replace(/\[\/h[1-6]\]/gi, '</b>')
+                .replace(/\[spoiler\]/gi, '<span class="se-spoiler" title="Spoiler">').replace(/\[\/spoiler\]/gi, '</span>')
+                .replace(/\s*\[\*\]/g, '\n• ')   // one list item per line
+                .replace(BB_TAG, '')
+                .replace(/[ \t]*\n[ \t]*/g, '\n').replace(/\n{3,}/g, '\n\n').trim(); // stripped tags leave blank runs
+        }
+    };
     // Node test hook: export the pure logic and bail before any DOM/storage access.
     if (typeof document === 'undefined') {
-        if (typeof module !== 'undefined') module.exports = { Resolver };
+        if (typeof module !== 'undefined') module.exports = { Resolver, Fmt };
         return;
     }
     const DARK = {
@@ -131,6 +210,74 @@
         { key: 'defaultReviewSort',label: 'Default review sort',                type: 'select', options: ['helpful', 'recent'] },
         { key: 'collapseByDefault',label: 'Start collapsed (on reload)',        type: 'toggle' }
     ];
+    // ==================== MANUAL OVERRIDES ====================
+    // "Wrong game?" picks live outside the versioned 7-day cache, so Refresh, expiry and
+    // script updates can't silently bring the wrong game back.
+    const OVERRIDES_KEY = 'se-overrides';
+    const Overrides = {
+        all() {
+            const raw = localStorage.getItem(OVERRIDES_KEY);
+            if (raw === null) return this._migrate();
+            try { return JSON.parse(raw) || {}; } catch { return {}; }
+        },
+        get(path) { return this.all()[path] || null; },
+        set(path, id) { // falsy id = back to auto-detect
+            const o = this.all();
+            if (id) o[path] = String(id); else delete o[path];
+            try { localStorage.setItem(OVERRIDES_KEY, JSON.stringify(o)); } catch {}
+        },
+        // One-time carry-over of picks that older versions stored inside cache entries.
+        _migrate() {
+            const o = {};
+            for (let i = 0; i < localStorage.length; i++) {
+                const k = localStorage.key(i);
+                if (!k || !k.startsWith(CONFIG.CACHE_PREFIX)) continue;
+                try {
+                    const d = JSON.parse(localStorage.getItem(k))?.data;
+                    const id = d?.manual && Resolver.appIdFromManualValue(d.steamUrl);
+                    const path = k.slice(k.indexOf(':', CONFIG.CACHE_PREFIX.length) + 1);
+                    if (id && path.startsWith('/')) o[path] = id;
+                } catch { /* unreadable entry — skip */ }
+            }
+            try { localStorage.setItem(OVERRIDES_KEY, JSON.stringify(o)); } catch {}
+            return o;
+        }
+    };
+    // ==================== RECENTLY VIEWED ====================
+    // Its own newest-first list (one row per page), so it is ordered by last view and
+    // survives cache expiry and version bumps without duplicates.
+    const RECENT_KEY = 'se-recent';
+    const Recent = {
+        list() {
+            try { const l = JSON.parse(localStorage.getItem(RECENT_KEY)); if (Array.isArray(l)) return l; } catch {}
+            return this._seedFromCache();
+        },
+        touch(path, name, desc) {
+            const l = this.list().filter(r => r.path !== path);
+            l.unshift({ path, name, desc: desc || '' });
+            // +1: the current page is listed but never shown on itself.
+            try { localStorage.setItem(RECENT_KEY, JSON.stringify(l.slice(0, CONFIG.MAX_RECENT + 1))); } catch {}
+        },
+        // Before the list exists, rebuild it from cache entries (any version), newest per path.
+        _seedFromCache() {
+            const byPath = new Map();
+            for (let i = 0; i < localStorage.length; i++) {
+                const k = localStorage.key(i);
+                if (!k || !k.startsWith(CONFIG.CACHE_PREFIX)) continue;
+                const path = k.slice(k.indexOf(':', CONFIG.CACHE_PREFIX.length) + 1);
+                if (!path.startsWith('/')) continue;
+                try {
+                    const d = JSON.parse(localStorage.getItem(k));
+                    const name = d?.data?.detailsData?.name;
+                    const ts = d.ts || '';
+                    if (name && (byPath.get(path)?.ts || '') <= ts) {
+                        byPath.set(path, { path, name, desc: d.data.ratingData?.review_score_desc || '', ts });
+                    }
+                } catch { /* unreadable entry — skip */ }
+            }
+            return [...byPath.values()].sort((a, b) => b.ts.localeCompare(a.ts)).map(({ ts, ...r }) => r);
+        }
+    };
     function detectTheme() {
         const contentEl = document.querySelector('.entry-content, .post-content, article, .site-content, main, #content')
                        || document.body;
@@ -191,7 +338,18 @@
                 animation: se-shimmer 1.5s ease infinite;
                 border-radius: 6px;
             }
-            .se-tab {
+            /* Host isolation: the site's button rules (uppercase Lato, 10px 30px padding, green
+               :hover/:focus) outrank bare class selectors, so ours are scoped under #se-card /
+               .se-lightbox to win on specificity. */
+            #se-card button, .se-lightbox button {
+                font-family: inherit; text-transform: none; letter-spacing: normal;
+                text-shadow: none; box-shadow: none; vertical-align: middle;
+            }
+            #se-card button:focus-visible, #se-card .se-img-card:focus-visible, #se-card .rv-text:focus-visible {
+                outline: 2px solid ${C.accent}; outline-offset: 2px;
+            }
+            .se-lightbox button:focus-visible { outline: 2px solid ${DARK.accent}; outline-offset: 2px; }
+            #se-card .se-tab {
                 padding: 4px 11px;
                 background: ${C.bg2};
                 color: ${C.txt2};
@@ -202,8 +360,10 @@
                 font-weight: 600;
                 transition: .2s;
             }
-            .se-tab:hover  { color: ${C.txt}; border-color: ${C.accent}; }
-            .se-tab.active { background: ${C.accentDark}; color: ${C.accent}; border-color: ${C.accent}; }
+            #se-card .se-tab:hover  { color: ${C.txt}; border-color: ${C.accent}; }
+            #se-card .se-tab.active { background: ${C.accentDark}; color: ${C.accent}; border-color: ${C.accent}; }
+            .se-spoiler { background: ${C.txt2}; color: transparent; border-radius: 3px; cursor: help; }
+            .se-spoiler:hover { background: none; color: inherit; }
             .se-img-card {
                 border-radius: 6px;
                 overflow: hidden;
@@ -242,41 +402,42 @@
                 max-width: 92vw; max-height: 90vh; object-fit: contain;
                 border-radius: 6px; cursor: default; animation: se-in .25s ease;
             }
-            .se-lb-btn {
+            /* The overlay is always black, so its controls always use the DARK palette. */
+            .se-lightbox .se-lb-btn {
                 position: absolute; top: 50%; transform: translateY(-50%);
-                background: rgba(22,27,34,.85); color: ${C.txt};
-                border: 1px solid ${C.border}; border-radius: 50%;
+                background: rgba(22,27,34,.85); color: ${DARK.txt};
+                border: 1px solid ${DARK.border}; border-radius: 50%; padding: 0;
                 width: 40px; height: 40px; font-size: 20px; cursor: pointer;
                 display: flex; align-items: center; justify-content: center; transition: .2s;
             }
-            .se-lb-btn:hover { background: ${C.bg2}; border-color: ${C.accent}; color: ${C.accent}; }
-            .se-lb-close {
+            .se-lightbox .se-lb-btn:hover { background: ${DARK.bg2}; border-color: ${DARK.accent}; color: ${DARK.accent}; }
+            .se-lightbox .se-lb-close {
                 position: absolute; top: 16px; right: 20px;
-                background: rgba(22,27,34,.85); color: ${C.txt};
-                border: 1px solid ${C.border}; border-radius: 50%;
+                background: rgba(22,27,34,.85); color: ${DARK.txt};
+                border: 1px solid ${DARK.border}; border-radius: 50%; padding: 0;
                 width: 36px; height: 36px; font-size: 18px; cursor: pointer;
                 display: flex; align-items: center; justify-content: center; transition: .2s;
             }
-            .se-lb-close:hover { background: ${C.bg2}; border-color: ${C.red}; color: ${C.red}; }
+            .se-lightbox .se-lb-close:hover { background: ${DARK.bg2}; border-color: ${DARK.red}; color: ${DARK.red}; }
             .se-lb-counter {
                 position: absolute; bottom: 20px; left: 50%; transform: translateX(-50%);
-                font-size: 13px; color: ${C.txt2};
+                font-size: 13px; color: ${DARK.txt2};
                 background: rgba(22,27,34,.85); padding: 4px 14px;
-                border-radius: 20px; border: 1px solid ${C.border};
+                border-radius: 20px; border: 1px solid ${DARK.border};
             }
-            .se-theme-btn {
+            #se-card .se-theme-btn {
                 background: none; border: none; color: ${C.txt2};
                 cursor: pointer; font-size: 14px; padding: 2px 7px;
                 border-radius: 4px; line-height: 1; transition: .2s;
             }
-            .se-theme-btn:hover { color: ${C.accent}; }
+            #se-card .se-theme-btn:hover { color: ${C.accent}; }
             #se-card::-webkit-scrollbar       { width: 4px; }
             #se-card::-webkit-scrollbar-thumb { background: ${C.accent}; border-radius: 2px; }
             @media (max-width: 480px) {
                 #se-toggle, #se-refresh, .se-theme-btn { font-size: 18px !important; padding: 7px 10px !important; }
-                .se-tab { padding: 6px 12px; }
-                .se-lb-btn   { width: 48px; height: 48px; }
-                .se-lb-close { width: 44px; height: 44px; }
+                #se-card .se-tab { padding: 6px 12px; }
+                .se-lightbox .se-lb-btn   { width: 48px; height: 48px; }
+                .se-lightbox .se-lb-close { width: 44px; height: 44px; }
             }
             @media (prefers-reduced-motion: reduce) {
                 .se-spinner   { animation: none; border-top-color: ${C.txt2}; }
@@ -340,13 +501,7 @@
             const toRemove = Math.max(1, entries.length - CONFIG.MAX_CACHE_ENTRIES);
             for (let i = 0; i < toRemove; i++) localStorage.removeItem(entries[i].key);
         },
-        // Attribute-safe: quotes are escaped too, so values may sit inside "..." attributes.
-        escHtml(s) {
-            if (!s) return '';
-            return String(s).replace(/[&<>"']/g, c => (
-                { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
-            ));
-        },
+        escHtml(s) { return Fmt.escHtml(s); },
         forceHttps(url) {
             return url ? url.replace(/^http:\/\//i, 'https://') : '';
         },
@@ -364,22 +519,10 @@
             if (d < 365) return `${Math.floor(d / 30)}mo ago`;
             return `${Math.floor(d / 365)}y ago`;
         },
-        ratingStars(desc) {
-            const map = {
-                'Overwhelmingly Positive': '★★★★★',
-                'Very Positive':           '★★★★½',
-                'Positive':                '★★★★☆',
-                'Mostly Positive':         '★★★½☆',
-                'Mixed':                   '★★★☆☆',
-                'Mostly Negative':         '★★☆☆☆',
-                'Negative':                '★½☆☆☆',
-                'Very Negative':           '★☆☆☆☆',
-                'Overwhelmingly Negative': '☆☆☆☆☆'
-            };
-            for (const [k, v] of Object.entries(map)) if (desc?.includes(k)) return v;
-            return '☆☆☆☆☆';
-        },
+        ratingStars(desc) { return Fmt.ratingStars(desc); },
         ratingColor(desc) {
+            // "No user reviews" / "3 user reviews": too few for a verdict — neutral, not red.
+            if (!desc || /user reviews/i.test(desc)) return C.txt3;
             if (desc?.includes('Overwhelmingly Positive') || desc?.includes('Very Positive')) return C.green;
             if (desc?.includes('Positive')) return '#7bc96f';
             if (desc?.includes('Mixed')) return C.yellow;
@@ -398,7 +541,7 @@
                 ...cfg,
                 timeout: 15000,
                 onload:    r => (r.status >= 200 && r.status < 300) ? res(r) : rej(new Error(`HTTP ${r.status}`)),
-                onerror:   rej,
+                onerror:   () => rej(new Error('Network error')), // GM passes a response object, not an Error
                 ontimeout: () => rej(new Error('Request timed out'))
             }));
         },
@@ -613,6 +756,7 @@
                     const k = localStorage.key(i);
                     if (k && k.startsWith(CONFIG.CACHE_PREFIX)) localStorage.removeItem(k);
                 }
+                localStorage.removeItem(RECENT_KEY);
                 location.reload();
             };
             panel.appendChild(purge);
@@ -670,10 +814,14 @@
             this._detailsForCache = null;
             this._compatForCache  = null;
             try {
+                const ovId  = Overrides.get(this.path);
+                const ovUrl = ovId ? `https://store.steampowered.com/app/${ovId}/` : null;
+                this._manual = !!ovUrl;
                 const cached = Utils.getCache(this.path);
                 let entry;
-                if (cached?.steamUrl) {
-                    this._setBadge(cached.manual ? 'manual' : 'cached', cached.manual ? C.accent : C.txt3, cached.manual ? 'Manually set Steam app ID' : 'Loaded from local cache (7-day TTL)');
+                // A cache entry is only reused when it agrees with the user's pick (if any).
+                if (cached?.steamUrl && (!ovUrl || cached.steamUrl === ovUrl)) {
+                    this._setBadge(ovUrl ? 'manual' : 'cached', ovUrl ? C.accent : C.txt3, ovUrl ? 'Manually set Steam app ID' : 'Loaded from local cache (7-day TTL)');
                     if (cached.ratingData)  this._cachedRating  = cached.ratingData;
                     if (cached.reviewsData) this._cachedReviews = cached.reviewsData;
                     if (cached.detailsData) this._cachedDetails = cached.detailsData;
@@ -681,9 +829,13 @@
                     entry = { ...cached };
                     await this._display(cached.steamUrl, gen);
                 } else {
-                    const { url, tier } = await this._fetchUrl();
+                    const res = ovUrl ? { url: ovUrl, tier: 'manual' } : await this._fetchUrl();
+                    if (gen !== this._gen) return;
+                    if (res.authWall) { this._authWall(); return; }
+                    const { url, tier } = res;
                     if (!url) return;
                     const badgeMap = {
+                        manual: [C.accent, 'manual', 'Manually set Steam app ID'],
                         page:  [C.green,  'page',   'Steam app ID extracted from the FitGirl page DOM'],
                         steam: [C.accent, 'search', 'Resolved via Steam store search by title'],
                         csrin: [C.yellow, 'cs.rin', 'Resolved via the CS.RIN.RU discussion thread']
@@ -702,7 +854,10 @@
                 if (this._detailsForCache && entry.detailsData !== this._detailsForCache) { entry.detailsData = this._detailsForCache; dirty = true; }
                 if (this._compatForCache  && entry.compatData  !== this._compatForCache)  { entry.compatData  = this._compatForCache;  dirty = true; }
                 if (dirty) Utils.setCache(this.path, entry);
+                if (entry.detailsData?.name) Recent.touch(this.path, entry.detailsData.name, entry.ratingData?.review_score_desc);
             } catch (e) {
+                if (gen !== this._gen) return; // a newer load owns the card
+                if (e.noMatch) { this._showNoMatch(e.message); return; }
                 console.error('[SE]', e);
                 this._setBody(`
                     <div style="color:${C.red};font-size:13px;margin-bottom:8px;">⚠ ${Utils.escHtml(e.message)}</div>
@@ -725,6 +880,11 @@
         async _fetchUrl() {
             const domUrl = this._fromPageDom();
             if (domUrl) return { url: domUrl, tier: 'page' };
+            // A search would only surface look-alike DLC for a game that isn't on Steam.
+            if (Resolver.isConsolePort(document.querySelector('.entry-title')?.textContent)) {
+                throw this._noMatch('This is a console port (recompiled/emulated), so it is most likely not on Steam.');
+            }
+            let searchErr = null;
             try {
                 const title = Resolver.titleFromPath(this.path);
                 if (title) {
@@ -732,16 +892,17 @@
                     if (url) return { url, tier: 'steam' };
                 }
             } catch (e) {
+                searchErr = e; // a network failure stays a retryable error, not "no match"
                 console.warn('[SE] Steam search failed:', e.message);
             }
-            if (!this.link) throw new Error('No Steam URL found on page');
+            if (!this.link) throw searchErr || this._noMatch('No confident Steam match for this post.');
             try {
                 const r = await API.csrin(this.link.href);
                 const m = r.responseText.match(/https?:\/\/store\.steampowered\.com\/app\/\d+[^\s"']*/i);
                 if (!m) throw new Error('Steam URL not found on CS.RIN.RU');
                 return { url: m[0], tier: 'csrin' };
             } catch (e) {
-                if (/HTTP (401|403)/.test(e.message)) { this._authWall(); return {}; }
+                if (/HTTP (401|403)/.test(e.message)) return { authWall: true }; // shown by _load if still current
                 throw e;
             }
         }
@@ -856,17 +1017,23 @@
                     // Stash for the single cache write performed by _load() at the end.
                     this._ratingForCache  = qs;
                     this._reviewsForCache = this._reviews;
+                } else {
+                    this._ratingUnavailable(); // e.g. a nonexistent app id: no summary at all
                 }
             } catch (e) {
                 if (gen !== this._gen) return;
                 console.error('[SE] rating error:', e);
-                const ratingEl = this.body.querySelector('#se-rating-inline');
-                if (ratingEl) {
-                    ratingEl.innerHTML = `<span style="color:${C.txt3};font-size:12px;">Rating unavailable</span>`;
-                }
+                this._ratingUnavailable();
             } finally {
                 resolve?.();
             }
+        }
+        // Replaces both loading skeletons, so nothing shimmers forever.
+        _ratingUnavailable() {
+            const ratingEl = this.body.querySelector('#se-rating-inline');
+            if (ratingEl) ratingEl.innerHTML = `<span style="color:${C.txt3};font-size:12px;">Rating unavailable</span>`;
+            const barEl = this.body.querySelector('#se-rating-bar');
+            if (barEl) barEl.innerHTML = '';
         }
         _renderRating(qs) {
             const pct = qs.total_reviews > 0
@@ -1065,6 +1232,14 @@
                         return;
                     }
                     d = entry.data;
+                    // Page assets or a search hit can belong to a DLC/soundtrack; show the base game
+                    // instead, unless the user deliberately picked it.
+                    if ((d.type === 'dlc' || d.type === 'music') && /^\d+$/.test(d.fullgame?.appid) && String(d.fullgame.appid) !== String(id) && !this._manual) {
+                        if (gen !== this._gen) return;
+                        Utils.setCache(this.path, { steamUrl: `https://store.steampowered.com/app/${d.fullgame.appid}/` });
+                        this._load();
+                        return;
+                    }
                     this._detailsForCache = d;
                 }
                 if (gen !== this._gen) return;
@@ -1166,6 +1341,7 @@
                             if (!videoUrl) return;
                             this._showVideoLightbox(i);
                         });
+                        this._activatable(card, `Play trailer: ${m.name || `Trailer ${i + 1}`}`);
                         grid.appendChild(card);
                     });
                     panel.appendChild(grid);
@@ -1185,6 +1361,7 @@
                                  style="width:100%;height:105px;object-fit:cover;display:block;">
                         `;
                         card.onclick = () => this._showLightbox(idx);
+                        this._activatable(card, `Open screenshot ${idx + 1}`);
                         grid.appendChild(card);
                     });
                     panel.appendChild(grid);
@@ -1226,23 +1403,29 @@
             chipRow.style.cssText = `display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:8px;
                 position:sticky;top:0;background:${C.bg1};padding-bottom:6px;z-index:1;`;
             const list = document.createElement('div');
+            // Chips can be clicked faster than Steam answers: only the newest request may render.
+            let seq = 0;
+            const load = async () => {
+                const my = ++seq;
+                list.innerHTML = `<span class="se-spinner"></span> Loading reviews…`;
+                try {
+                    const data = await API.reviews(this.appId, CONFIG.MAX_COMMENTS, state);
+                    if (my === seq && gen === this._gen) this._renderReviewList(list, data.reviews || []);
+                } catch {
+                    if (my === seq && gen === this._gen) list.innerHTML = `<span style="color:${C.txt3};font-size:12px;">Could not load reviews.</span>`;
+                }
+            };
             const mkChip = (label, key, val) => {
                 const b = document.createElement('button');
                 b.className = 'se-tab' + (state[key] === val ? ' active' : '');
                 b.textContent = label;
                 b.dataset.k = key;
-                b.onclick = async () => {
+                b.onclick = () => {
                     if (state[key] === val) return;
                     state[key] = val;
                     chipRow.querySelectorAll(`[data-k="${key}"]`).forEach(x => x.classList.remove('active'));
                     b.classList.add('active');
-                    list.innerHTML = `<span class="se-spinner"></span> Loading reviews…`;
-                    try {
-                        const data = await API.reviews(this.appId, CONFIG.MAX_COMMENTS, state);
-                        this._renderReviewList(list, data.reviews || []);
-                    } catch {
-                        list.innerHTML = `<span style="color:${C.txt3};font-size:12px;">Could not load reviews.</span>`;
-                    }
+                    load();
                 };
                 return b;
             };
@@ -1259,10 +1442,7 @@
             if (state.filter === 'helpful' && state.review_type === 'all') {
                 this._renderReviewList(list, revs);
             } else {
-                list.innerHTML = `<span class="se-spinner"></span> Loading reviews…`;
-                API.reviews(this.appId, CONFIG.MAX_COMMENTS, state)
-                    .then(data => { if (gen === this._gen) this._renderReviewList(list, data.reviews || []); })
-                    .catch(() => { if (gen === this._gen) this._renderReviewList(list, revs); });
+                load();
             }
         }
         _renderReviewList(list, revs) {
@@ -1275,38 +1455,36 @@
         }
         _buildReviewEl(rv) {
             const col         = rv.voted_up ? C.green : C.red;
-            const text        = rv.review || '';
-            const escapedText = Utils.escHtml(text);
-            const short       = text.length > 180;
-            const clip        = short ? Utils.escHtml(text.slice(0, 180)) + '…' : escapedText;
+            const plain       = Fmt.bbcodeToText(rv.review);
+            const full        = Fmt.bbcodeToHtml(rv.review);
+            const short       = plain.length > 180;
+            const clip        = Utils.escHtml(plain.slice(0, 180)) + '…';
             const helpScore   = rv.votes_up ?? 0;
             let expanded      = false;
             const div = document.createElement('div');
             div.className = 'se-review';
             div.style.borderLeftColor = col;
-            const username = Utils.escHtml(rv.author?.personaname ?? 'User');
+            // GetAppReviews has no reviewer name/avatar; these flags and playtimes are what it has.
+            const author = rv.author || {};
+            const flags = [
+                rv.primarily_steam_deck        && '🎮 Steam Deck',
+                rv.written_during_early_access && '🚧 Early Access',
+                rv.received_for_free           && '🆓 Free copy'
+            ].filter(Boolean).map(f => `<span class="se-genre-pill" style="font-size:10px;padding:1px 6px;">${f}</span>`).join('');
             div.innerHTML = `
-                <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;">
-                    <span class="se-avatar-wrap" style="flex-shrink:0;"></span>
-                    <div style="flex:1;min-width:0;">
-                        <span style="font-weight:700;font-size:13px;">
-                            ${username}
-                        </span>
-                        <span style="margin-left:6px;font-size:11px;padding:2px 7px;border-radius:10px;
-                                     color:${col};background:${rv.voted_up ? 'rgba(63,185,80,.18)' : 'rgba(248,81,73,.18)'};">
-                            ${rv.voted_up ? '✓ Recommended' : '✗ Not Recommended'}
-                        </span>
-                    </div>
-                    <span style="font-size:11px;color:${C.txt3};flex-shrink:0;">
-                        ⏱ ${Utils.formatMins(rv.author?.playtime_forever ?? 0)}
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:6px;">
+                    <span style="font-size:11px;font-weight:700;padding:2px 7px;border-radius:10px;
+                                 color:${col};background:${rv.voted_up ? 'rgba(63,185,80,.18)' : 'rgba(248,81,73,.18)'};">
+                        ${rv.voted_up ? '✓ Recommended' : '✗ Not Recommended'}
+                    </span>
+                    ${flags}
+                    <span style="font-size:11px;color:${C.txt3};margin-left:auto;"
+                          title="Total playtime: ${Utils.formatMins(author.playtime_forever ?? 0)}">
+                        ⏱ ${Utils.formatMins(author.playtime_at_review ?? author.playtime_forever ?? 0)} at review
                         · ${Utils.formatDate(rv.timestamp_created)}
                     </span>
                 </div>
-                <div class="rv-text"
-                     style="font-size:12px;line-height:1.6;color:${C.txt2};cursor:${short ? 'pointer' : 'default'};"
-                     title="${short ? 'Click to expand' : ''}">
-                    ${clip}
-                </div>
+                <div class="rv-text" style="font-size:12px;line-height:1.6;color:${C.txt2};white-space:pre-line;word-break:break-word;cursor:${short ? 'pointer' : 'default'};" title="${short ? 'Click to expand' : ''}"></div>
                 <div style="margin-top:7px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                     <div style="display:flex;align-items:center;gap:4px;font-size:11px;padding:3px 8px;
                                 border-radius:5px;background:rgba(63,185,80,.12);
@@ -1323,25 +1501,16 @@
                     </span>
                 </div>
             `;
-            const avatarWrap = div.querySelector('.se-avatar-wrap');
-            if (rv.author?.avatar) {
-                const img = document.createElement('img');
-                img.src = rv.author.avatar;
-                img.loading = 'lazy';
-                img.width = 28;
-                img.height = 28;
-                img.style.cssText = `border-radius:50%;border:2px solid ${col};`;
-                img.addEventListener('error', () => { img.style.display = 'none'; });
-                avatarWrap.appendChild(img);
-            }
+            // Filled apart from the template, so an unclosed [b]/[i]/… can't spill into the rows below.
+            const rvText = div.querySelector('.rv-text');
+            rvText.innerHTML = short ? clip : full;
             if (short) {
-                const rvText = div.querySelector('.rv-text');
                 rvText.tabIndex = 0;
                 rvText.setAttribute('role', 'button');
                 rvText.setAttribute('aria-expanded', 'false');
                 const toggle = () => {
                     expanded = !expanded;
-                    rvText.innerHTML = expanded ? escapedText : clip;
+                    rvText.innerHTML = expanded ? full : clip;
                     rvText.title = expanded ? 'Click to collapse' : 'Click to expand';
                     rvText.setAttribute('aria-expanded', String(expanded));
                 };
@@ -1377,13 +1546,13 @@
             const errMsg = document.createElement('div');
             errMsg.style.cssText = `
                 display:none;flex-direction:column;align-items:center;gap:10px;
-                color:${C.txt3};font-size:13px;`;
+                color:${DARK.txt3};font-size:13px;`;
             const titleBar = document.createElement('div');
             titleBar.style.cssText = `
                 position:absolute;top:16px;left:50%;transform:translateX(-50%);
-                font-size:13px;color:${C.txt2};background:rgba(22,27,34,.85);
-                padding:4px 14px;border-radius:20px;border:1px solid ${C.border};
-                white-space:nowrap;max-width:80vw;overflow:hidden;text-overflow:ellipsis;`;
+                font-size:13px;color:${DARK.txt2};background:rgba(22,27,34,.85);
+                padding:4px 14px;border-radius:20px;border:1px solid ${DARK.border};
+                white-space:nowrap;max-width:calc(100vw - 150px);overflow:hidden;text-overflow:ellipsis;`;
             const counter = document.createElement('div');
             counter.className = 'se-lb-counter';
             const loadTrailer = (idx) => {
@@ -1401,8 +1570,8 @@
                 errMsg.innerHTML = `
                     <span>Video failed to load</span>
                     <a href="${Utils.escHtml(url)}" target="_blank" rel="noopener noreferrer"
-                       style="padding:5px 14px;background:${C.bg2};color:${C.accent};
-                              border:1px solid ${C.accent};border-radius:5px;font-size:12px;
+                       style="padding:5px 14px;background:${DARK.bg2};color:${DARK.accent};
+                              border:1px solid ${DARK.accent};border-radius:5px;font-size:12px;
                               text-decoration:none;" onclick="event.stopPropagation();">
                         Open in new tab
                     </a>`;
@@ -1604,6 +1773,33 @@
             p.style.opacity = visible ? '1' : '0';
             return p;
         }
+        // Click-only <div> thumbnails become reachable by Tab and openable with Enter/Space.
+        _activatable(el, label) {
+            el.tabIndex = 0;
+            el.setAttribute('role', 'button');
+            el.setAttribute('aria-label', label);
+            // Space acts on keyup like a native button; on keydown, its keyup would land on the
+            // lightbox's freshly focused close button.
+            el.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter') { e.preventDefault(); el.click(); }
+                else if (e.key === ' ') e.preventDefault(); // no page scroll
+            });
+            el.addEventListener('keyup', (e) => { if (e.key === ' ') { e.preventDefault(); el.click(); } });
+        }
+        _noMatch(msg) { return Object.assign(new Error(msg), { noMatch: true }); }
+        // Neutral (not an error, nothing to retry): the post has no confident Steam match.
+        _showNoMatch(msg) {
+            this._setBadge('', '');
+            this._setBody(`
+                <div style="color:${C.txt2};font-size:13px;margin-bottom:8px;">ℹ ${Utils.escHtml(msg)}</div>
+                <button id="se-manual"
+                    style="padding:4px 12px;background:${C.bg2};color:${C.txt};
+                           border:1px solid ${C.border};border-radius:5px;cursor:pointer;font-size:12px;">
+                    Pick the right game
+                </button>
+            `);
+            this.body.querySelector('#se-manual')?.addEventListener('click', () => this._showPicker());
+        }
         _authWall() {
             this._setBody(`
                 <div style="padding:10px 12px;background:rgba(210,153,34,.1);
@@ -1622,12 +1818,19 @@
                                border:1px solid ${C.border};border-radius:5px;cursor:pointer;font-size:12px;">
                         Reload
                     </button>
+                    <button id="se-manual"
+                        style="margin-left:6px;padding:4px 12px;background:${C.bg2};color:${C.txt};
+                               border:1px solid ${C.border};border-radius:5px;cursor:pointer;font-size:12px;">
+                        Pick the right game
+                    </button>
                 </div>
             `);
             this.body.querySelector('#se-auth')?.addEventListener('click',
                 () => GM_openInTab(this.link.href, { active: true }));
             this.body.querySelector('#se-reload')?.addEventListener('click',
                 () => location.reload());
+            // Search now refuses weak matches, so this wall is reached more often: offer the picker too.
+            this.body.querySelector('#se-manual')?.addEventListener('click', () => this._showPicker());
         }
         _applyManual(value) {
             const id = Resolver.appIdFromManualValue(value);
@@ -1637,8 +1840,9 @@
             }
             this._applyAppId(id);
         }
-        _applyAppId(id) {
-            Utils.setCache(this.path, { steamUrl: `https://store.steampowered.com/app/${id}/`, manual: true });
+        _applyAppId(id) { // null = drop the pick and auto-detect again
+            Overrides.set(this.path, id);
+            Utils.clearCache(this.path);
             this._reviews = null;
             this._cachedRating    = null;
             this._cachedReviews   = null;
@@ -1705,43 +1909,34 @@
             cancel.textContent = 'Cancel';
             cancel.onclick = () => this._load();
             foot.appendChild(paste);
+            if (Overrides.get(this.path)) {
+                const auto = document.createElement('button');
+                auto.className = 'se-tab';
+                auto.textContent = '↺ Auto-detect';
+                auto.title = 'Forget your pick for this page';
+                auto.onclick = () => this._applyAppId(null);
+                foot.appendChild(auto);
+            }
             foot.appendChild(cancel);
             box.appendChild(foot);
             this.body.appendChild(box);
         }
-        // ── Recently viewed (from cache, zero network) ──────────────────────
+        // ── Recently viewed (own list, zero network) ────────────────────────
         _renderRecent() {
             if (!Settings.get('showRecent')) return;
             const slot = this.body.querySelector('#se-recent');
             if (!slot) return;
-            const rows = [];
-            for (let i = 0; i < localStorage.length; i++) {
-                const k = localStorage.key(i);
-                if (!k || !k.startsWith(CONFIG.CACHE_PREFIX)) continue;
-                const rest = k.slice(CONFIG.CACHE_PREFIX.length);
-                const sep = rest.indexOf(':');
-                if (sep === -1) continue;
-                const path = rest.slice(sep + 1);
-                if (!path.startsWith('/') || path === this.path) continue;
-                try {
-                    // Tolerant of entries written by older versions: read only name/rating.
-                    const d = JSON.parse(localStorage.getItem(k));
-                    const name = d?.data?.detailsData?.name;
-                    if (!name) continue;
-                    rows.push({ path, name, ts: d.ts || '', desc: d.data.ratingData?.review_score_desc || '' });
-                } catch { /* unreadable entry — skip */ }
-            }
+            const rows = Recent.list().filter(r => r.path !== this.path).slice(0, CONFIG.MAX_RECENT);
             if (!rows.length) return;
-            rows.sort((a, b) => b.ts.localeCompare(a.ts));
             const det = document.createElement('details');
             det.style.cssText = `margin-top:12px;border-top:1px solid ${C.border};padding-top:8px;`;
             const sum = document.createElement('summary');
-            sum.textContent = `🕘 Recently viewed (${Math.min(rows.length, CONFIG.MAX_RECENT)})`;
+            sum.textContent = `🕘 Recently viewed (${rows.length})`;
             sum.style.cssText = `cursor:pointer;font-size:12px;font-weight:600;color:${C.txt2};`;
             det.appendChild(sum);
             const list = document.createElement('div');
             list.style.cssText = 'display:flex;flex-direction:column;gap:4px;margin-top:8px;';
-            rows.slice(0, CONFIG.MAX_RECENT).forEach(r => {
+            rows.forEach(r => {
                 const line = document.createElement('div');
                 line.style.cssText = 'display:flex;align-items:center;gap:8px;font-size:12px;';
                 const a = document.createElement('a');
@@ -1783,6 +1978,7 @@
             if (k.startsWith(CONFIG.CACHE_PREFIX)) keysToRemove.push(k);
         }
         keysToRemove.forEach(k => { localStorage.removeItem(k); count++; });
+        localStorage.removeItem(RECENT_KEY); // derived from the cache before v1.17; purge it too
         const msg = count > 0
             ? `Purged ${count} cached entries. Reload the page to fetch fresh data.`
             : 'Cache is already empty.';
@@ -1793,9 +1989,10 @@
         }
     });
     // ==================== BOOT ====================
-    const isSinglePost = document.body.classList.contains('single')
-                      || (!Resolver.isListPath(location.pathname, location.search)
-                          && document.querySelectorAll('article.post').length === 1);
+    const isSinglePost = (document.body.classList.contains('single')
+                          || (!Resolver.isListPath(location.pathname, location.search)
+                              && document.querySelectorAll('article.post').length === 1))
+                      && !Resolver.isNonGamePost(location.pathname, document.querySelector('article.post')?.className);
     let activeCard = null;
     if (isSinglePost) {
         activeCard = new SteamCard();
