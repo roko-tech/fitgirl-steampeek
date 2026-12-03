@@ -6,21 +6,23 @@ A userscript that adds a compact Steam info card to FitGirl Repacks pages, givin
 
 ## Features
 
-- **Steam Ratings** — star rating, review score, positive percentage bar
+- **Steam Ratings** — star rating, review score, positive percentage bar, plus Steam's **Recent Reviews** verdict (last 30 days, the same count the store shows; hidden under 10 reviews)
 - **Metacritic Score** — colored badge (green/yellow/red) linked to the Metacritic page
-- **Steam Deck & Proton** — ProtonDB community tier and Valve's official Steam Deck verdict (Verified/Playable/Unsupported)
-- **PCGamingWiki** — one-click link to the game's fixes, DRM/Denuvo, and anti-cheat info
+- **Steam Deck & Proton** — ProtonDB community tier and Valve's official Steam Deck verdict (Verified/Playable/Unsupported); click a pill to open the ProtonDB reports or the Steam store page
+- **PCGamingWiki & SteamDB** — one-click links to the game's fixes, DRM/Denuvo and anti-cheat info, and to its price, player and update history
 - **Price & Savings** — current Steam price, live discount, or “Free to Play”
 - **System Requirements** — minimum/recommended specs in a dedicated tab
 - **DRM & Account Notices** — Denuvo/DRM and third-party-account warnings straight from Steam
 - **Wrong Game? Picker** — an inline picker of Steam search candidates (with thumbnails) to fix resolution in one click, plus a paste-a-URL fallback. Your pick is remembered for that page (it survives Refresh, cache expiry, and script updates); **↺ Auto-detect** in the picker forgets it
 - **Recently Viewed** — a collapsible list of the games you last looked at, served from the local cache
-- **Settings** — a ⚙ panel to toggle sections (compat pills, feature pills, description, PCGamingWiki), pick the default tab/review sort/theme, and start collapsed
+- **Rating Chips on List Pages** — the home page, tags, categories and search results get a small ★ rating chip under each post title, linking to the Steam store. Chips load as you scroll (two requests at a time), are kept for 24 hours, and reuse anything already known, so a revisit costs no requests. Search results only show excerpts, so there only games you've opened get a chip
+- **Settings** — a ⚙ panel to toggle sections (compat pills, feature pills, description, PCGamingWiki/SteamDB links, list-page chips), pick the default tab/review sort/theme, and start collapsed. The panel lives in the card, so open any game page to change the list-page chip setting
 - **Game Info Bar** — price, release date, developer, genres, plus platform / controller / co-op / DLC / maturity signals and a short description
 - **Trailers** — watch Steam trailers in a fullscreen lightbox with HLS streaming support, navigate between trailers with arrow keys
-- **Screenshots** — browse screenshots in a lightbox overlay with keyboard navigation
+- **Screenshots** — browse every Steam screenshot in a lightbox overlay with keyboard navigation
+- **Compact Media** — one row of trailers and two rows of screenshots, with **Show all N** for the rest; on phones they become a swipe strip
 - **Accessible Lightboxes** — dialog roles, labelled controls, focus trap/restore, and mobile-friendly touch targets
-- **Most Helpful Reviews** — filter (Positive/Negative) and sort (Helpful/Recent) the review list inline; Steam's review formatting is rendered, with playtime at review and Steam Deck / Early Access / free-copy flags
+- **Most Helpful Reviews** — filter (Positive/Negative) and sort (Helpful/Recent) the review list inline, and **Load more** 15 at a time; Steam's review formatting is rendered, with playtime at review and Steam Deck / Early Access / free-copy flags
 - **Smart Caching** — caches Steam data in localStorage (7-day expiry) with automatic quota management
 - **3-Tier URL Resolution** — finds the Steam page via the embedded trailer/asset URL on the FitGirl page, then the Steam Search API by URL slug, then CS.RIN.RU as a last resort
 - **Light & Dark Mode** — auto-detects the page theme (and re-detects when the page toggles theme) and adapts colors
@@ -68,14 +70,15 @@ When you open a game page on FitGirl Repacks, the script:
 
 | Permission | Reason |
 |---|---|
-| `store.steampowered.com` | Fetch game details, reviews, search, and Steam Deck compatibility |
+| `store.steampowered.com` | Fetch game details, search, and Steam Deck compatibility |
+| `api.steampowered.com` | Fetch reviews, rating summaries and recent-review counts |
 | `cs.rin.ru` | Fallback Steam URL extraction (requires login) |
 | `www.protondb.com` | Fetch ProtonDB / Steam Deck Proton compatibility tier |
 | `cdn.jsdelivr.net` | Load hls.js for trailer streaming |
 
 ## Development
 
-The resolution logic (title extraction, tier-0 appid matching, search-result picking) is pure and unit-tested:
+The resolution and formatting logic (title extraction, tier-0 appid matching, search-result picking, DLC → base game, review BBCode, Steam's verdict thresholds) is pure and unit-tested:
 
 ```
 node --test
@@ -84,6 +87,8 @@ node --test
 ## Cache Management
 
 The script caches Steam data in `localStorage` to avoid repeated API calls. Cache entries expire after 7 days.
+
+List-page chips are kept separately for 24 hours (the resolved app id longer). Purging clears them too.
 
 To manually clear all cached data:
 - Click the Violentmonkey/Tampermonkey icon in your browser toolbar

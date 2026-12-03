@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         FitGirl SteamPeek
 // @namespace    https://github.com/roko-tech/fitgirl-steampeek
-// @version      1.17
+// @version      1.18
 // @description  Peek at Steam ratings, trailers, screenshots, and reviews directly on FitGirl pages
 // @author       roko-tech
 // @license      MIT
@@ -27,11 +27,14 @@
     'use strict';
     const CONFIG = {
         // Derived from @version so the cache-key namespace can't drift from the release version.
-        VERSION: (typeof GM_info !== 'undefined' && GM_info.script?.version) || '1.17',
+        VERSION: (typeof GM_info !== 'undefined' && GM_info.script?.version) || '1.18',
         CACHE_PREFIX: 'se8:',
         CACHE_EXPIRY_DAYS: 7,
-        MAX_COMMENTS: 15,
-        MAX_SCREENSHOTS: 9,
+        MAX_COMMENTS: 15,            // reviews per page ("Load more" adds another page)
+        PREVIEW_TRAILERS: 3,         // one row of the 3-column grid; "Show all" reveals the rest
+        PREVIEW_SHOTS: 6,            // two rows
+        MAX_CHIPS: 300,              // list-page rating chips kept in their own store
+        CHIP_TTL_HOURS: 24,
         MAX_GENRES: 4,
         MAX_CACHE_ENTRIES: 50,
         MAX_PICKER: 6,
@@ -109,6 +112,11 @@
             return /\bcategory-updates-digest\b/.test(articleClass || '')
                 || /^\/(upcoming-repacks|updates-digest)/.test(pathname);
         },
+        // A DLC/soundtrack's base game (appdetails data), or null when it is the game itself.
+        baseAppId(d) {
+            const id = (d?.type === 'dlc' || d?.type === 'music') && String(d.fullgame?.appid ?? '');
+            return id && /^\d+$/.test(id) && id !== String(d.steam_appid) ? id : null;
+        },
         appIdFromManualValue(value) {
             const m = String(value).match(/\/app\/(\d+)/) || String(value).trim().match(/^(\d+)$/);
             return m ? m[1] : null;
@@ -137,6 +145,16 @@
         },
         // Exact lookup: substring matching made "Mostly Positive" hit "Positive" first.
         ratingStars(desc) { return this.STARS[String(desc || '').trim()] || '☆☆☆☆☆'; },
+        // Steam's verdict for a positive/total count: the store's thresholds, with the % floored
+        // as the store shows it (333 reviews at 94.9% read "94%"). Under 10 reviews: no verdict.
+        verdict(pos, total) {
+            if (!(total >= 10) || !(pos >= 0)) return null;
+            const pct = Math.floor(pos / total * 100);
+            const desc = pct >= 80 ? (pct >= 95 && total >= 500 ? 'Overwhelmingly Positive' : total >= 50 ? 'Very Positive' : 'Positive')
+                : pct >= 70 ? 'Mostly Positive' : pct >= 40 ? 'Mixed' : pct >= 20 ? 'Mostly Negative'
+                : total >= 500 ? 'Overwhelmingly Negative' : total >= 50 ? 'Very Negative' : 'Negative';
+            return { desc, pct };
+        },
         // Steam review BBCode → one-line plain text (collapsed previews; spoilers stay hidden).
         bbcodeToText(s) {
             return String(s || '').replace(/\[spoiler\][\s\S]*?\[\/spoiler\]/gi, ' (spoiler) ').replace(/\[\*\]/g, ' • ').replace(BB_TAG, ' ').replace(/\s+/g, ' ').trim();
@@ -180,7 +198,7 @@
     // ==================== SETTINGS ====================
     const SETTINGS_KEY = 'se-settings';
     const SETTINGS_DEFAULTS = {
-        showCompat: true, showFeaturePills: true, showBlurb: true, showPcgw: true, showRecent: true,
+        showCompat: true, showFeaturePills: true, showBlurb: true, showPcgw: true, showRecent: true, showListChips: true,
         defaultMediaTab: 'trailers', defaultReviewSort: 'helpful', collapseByDefault: false
     };
     const Settings = {
@@ -204,8 +222,9 @@
         { key: 'showCompat',       label: 'ProtonDB / Steam Deck pills',        type: 'toggle' },
         { key: 'showFeaturePills', label: 'Platform / controller / DLC pills',  type: 'toggle' },
         { key: 'showBlurb',        label: 'Game description',                   type: 'toggle' },
-        { key: 'showPcgw',         label: 'PCGamingWiki link',                  type: 'toggle' },
+        { key: 'showPcgw',         label: 'PCGamingWiki / SteamDB links',       type: 'toggle' },
         { key: 'showRecent',       label: 'Recently viewed list',               type: 'toggle' },
+        { key: 'showListChips',    label: 'Rating chips on list pages',         type: 'toggle' },
         { key: 'defaultMediaTab',  label: 'Default tab',                        type: 'select', options: ['trailers', 'screenshots', 'reviews', 'sysreq'] },
         { key: 'defaultReviewSort',label: 'Default review sort',                type: 'select', options: ['helpful', 'recent'] },
         { key: 'collapseByDefault',label: 'Start collapsed (on reload)',        type: 'toggle' }
@@ -278,6 +297,25 @@
             return [...byPath.values()].sort((a, b) => b.ts.localeCompare(a.ts)).map(({ ts, ...r }) => r);
         }
     };
+    // ==================== LIST-PAGE CHIP STORE ====================
+    // Per post path: { id, desc, pct, n, ts }. The resolved app id (DLC already mapped to its
+    // base game) is kept for good; the rating is refetched after CHIP_TTL_HOURS.
+    const CHIPS_KEY = 'se-chips';
+    const ChipStore = {
+        all() { try { return JSON.parse(localStorage.getItem(CHIPS_KEY)) || {}; } catch { return {}; } },
+        get(path) { return this.all()[path] || null; },
+        fresh(rec) { return !!rec?.desc && Date.now() - (rec.ts || 0) < CONFIG.CHIP_TTL_HOURS * 3600e3; },
+        set(path, rec) {
+            const o = this.all();
+            o[path] = rec;
+            const keys = Object.keys(o);
+            if (keys.length > CONFIG.MAX_CHIPS) {
+                keys.sort((a, b) => (o[a].ts || 0) - (o[b].ts || 0))
+                    .slice(0, keys.length - CONFIG.MAX_CHIPS).forEach(k => delete o[k]);
+            }
+            try { localStorage.setItem(CHIPS_KEY, JSON.stringify(o)); } catch {}
+        }
+    };
     function detectTheme() {
         const contentEl = document.querySelector('.entry-content, .post-content, article, .site-content, main, #content')
                        || document.body;
@@ -300,6 +338,8 @@
         return pref === 'auto' ? detectTheme() : pref;
     }
     let C = resolveTheme() === 'light' ? LIGHT : DARK;
+    // Rating tone → color for the current theme (Utils.ratingTone names the tone).
+    function toneColors() { return { none: C.txt3, good: C.green, fair: '#7bc96f', mixed: C.yellow, bad: C.red }; }
     // ==================== DYNAMIC STYLES ====================
     let styleEl = null;
     function injectStyles() {
@@ -372,6 +412,24 @@
                 transition: .2s;
             }
             .se-img-card:hover { border-color: ${C.accent}; transform: scale(1.03); }
+            /* Media grids: 3 columns, extra tiles hidden until "Show all" (a swipe strip on phones). */
+            #se-card .se-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+            #se-card .se-grid.se-collapsed > .se-extra { display: none; }
+            #se-card .se-show-all { margin-top: 8px; }
+            #se-card a.se-genre-pill { text-decoration: none; cursor: pointer; }
+            #se-card a.se-genre-pill:hover { background: ${C.bg1}; }
+            /* List-page rating chips sit in the host's .entry-meta, outside #se-card, so the
+               host's link/meta rules (uppercase, gray, underline) are overridden explicitly. */
+            a.se-chip {
+                display: inline-flex; align-items: center; gap: 4px; margin-right: 10px;
+                padding: 1px 7px; border-radius: 10px; border: 1px solid; vertical-align: middle;
+                font: 600 11px/1.5 -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif !important;
+                text-transform: none !important; letter-spacing: normal !important;
+                text-decoration: none !important; white-space: nowrap;
+            }
+            a.se-chip:hover { background: ${C.bg2}; }
+            a.se-chip .se-chip-stars { color: #ffd700; letter-spacing: 1px; }
+            ${Object.entries(toneColors()).map(([t, c]) => `a.se-chip--${t} { color: ${c} !important; border-color: ${c}88; }`).join('\n            ')}
             .se-review {
                 padding: 10px 12px;
                 border-radius: 8px;
@@ -436,6 +494,10 @@
             @media (max-width: 480px) {
                 #se-toggle, #se-refresh, .se-theme-btn { font-size: 18px !important; padding: 7px 10px !important; }
                 #se-card .se-tab { padding: 6px 12px; }
+                #se-card .se-grid { display: flex; overflow-x: auto; scroll-snap-type: x mandatory; padding-bottom: 6px; }
+                #se-card .se-grid > * { flex: 0 0 72%; scroll-snap-align: start; }
+                #se-card .se-grid.se-collapsed > .se-extra { display: block; }
+                #se-card .se-show-all { display: none; }
                 .se-lightbox .se-lb-btn   { width: 48px; height: 48px; }
                 .se-lightbox .se-lb-close { width: 44px; height: 44px; }
             }
@@ -520,14 +582,16 @@
             return `${Math.floor(d / 365)}y ago`;
         },
         ratingStars(desc) { return Fmt.ratingStars(desc); },
-        ratingColor(desc) {
+        // Named tones (not colors) so list-page chips can be recolored by CSS on a theme change.
+        ratingTone(desc) {
             // "No user reviews" / "3 user reviews": too few for a verdict — neutral, not red.
-            if (!desc || /user reviews/i.test(desc)) return C.txt3;
-            if (desc?.includes('Overwhelmingly Positive') || desc?.includes('Very Positive')) return C.green;
-            if (desc?.includes('Positive')) return '#7bc96f';
-            if (desc?.includes('Mixed')) return C.yellow;
-            return C.red;
+            if (!desc || /user reviews/i.test(desc)) return 'none';
+            if (desc.includes('Overwhelmingly Positive') || desc.includes('Very Positive')) return 'good';
+            if (desc.includes('Positive')) return 'fair';
+            if (desc.includes('Mixed')) return 'mixed';
+            return 'bad';
         },
+        ratingColor(desc) { return toneColors()[this.ratingTone(desc)]; },
         metacriticColor(score) {
             if (score >= 75) return '#6c3';
             if (score >= 50) return '#fc3';
@@ -561,8 +625,24 @@
             // filter 0=helpful 1=recent · review_type 0=all 1=positive 2=negative · purchase_type 1=all.
             const filter = opts.filter === 'recent' ? 1 : 0;
             const reviewType = opts.review_type === 'positive' ? 1 : opts.review_type === 'negative' ? 2 : 0;
-            const r = await this.req({ method: 'GET', url: `https://api.steampowered.com/IUserReviewsService/GetAppReviews/v1/?appid=${id}&filter=${filter}&review_type=${reviewType}&purchase_type=1&languages%5B0%5D=english&num_per_page=${n}` });
+            const cursor = opts.cursor ? `&cursor=${encodeURIComponent(opts.cursor)}` : '';
+            const r = await this.req({ method: 'GET', url: `https://api.steampowered.com/IUserReviewsService/GetAppReviews/v1/?appid=${id}&filter=${filter}&review_type=${reviewType}&purchase_type=1&languages%5B0%5D=english&num_per_page=${n}${cursor}` });
             return JSON.parse(r.responseText).response || {};
+        },
+        // Steam's "Recent Reviews" counts: last 30 days, all languages, Steam purchasers
+        // (purchase_type=0). That scope reproduces the store's own count (verified 2026-12-03).
+        async recentReviews(id) {
+            const count = async type => {
+                const r = await this.req({ method: 'GET', url: `https://api.steampowered.com/IUserReviewsService/GetAppReviews/v1/?appid=${id}&filter=0&day_range=30&review_type=${type}&purchase_type=0&languages%5B0%5D=all&num_per_page=1` });
+                return JSON.parse(r.responseText).response?.total_matching;
+            };
+            const [total, pos] = await Promise.all([count(0), count(1)]);
+            return Number.isFinite(total) && Number.isFinite(pos) ? { total, pos } : null;
+        },
+        // ~10 KB instead of ~25 KB: enough to tell a DLC/soundtrack from its base game.
+        async appBasics(id) {
+            const r = await this.req({ method: 'GET', url: `https://store.steampowered.com/api/appdetails?appids=${id}&filters=basic` });
+            return JSON.parse(r.responseText)?.[id]?.data || null;
         },
         async steamSearch(title) {
             // cc is mandatory: without it storesearch returns zero results (verified 2026-07-02).
@@ -586,6 +666,7 @@
             this.anchor     = null;
             this.appId      = null;
             this._reviews   = null;
+            this._reviewsCursor = null;
             this._collapsed = (() => {
                 if (Settings.get('collapseByDefault')) return true; // the setting wins on every load
                 return localStorage.getItem('se-collapsed') === '1';
@@ -757,6 +838,7 @@
                     if (k && k.startsWith(CONFIG.CACHE_PREFIX)) localStorage.removeItem(k);
                 }
                 localStorage.removeItem(RECENT_KEY);
+                localStorage.removeItem(CHIPS_KEY);
                 location.reload();
             };
             panel.appendChild(purge);
@@ -935,7 +1017,7 @@
             const isLight = C === LIGHT;
             this._setBody(`
                 <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
-                    <span style="display:inline-flex;align-items:center;gap:10px;">
+                    <span style="display:inline-flex;align-items:center;flex-wrap:wrap;gap:6px 10px;">
                         <a href="${Utils.escHtml(steamUrl)}" target="_blank" rel="noopener noreferrer"
                            style="display:inline-flex;align-items:center;gap:6px;padding:5px 14px;
                                   background:linear-gradient(135deg,${C.accentDark},${isLight ? '#b6d4f0' : '#2a475e'});
@@ -950,7 +1032,10 @@
                            style="background:none;border:none;color:${C.txt3};cursor:pointer;font-size:14px;padding:0 2px;line-height:1;">⧉</button>
                         ${Settings.get('showPcgw') ? `<a href="https://www.pcgamingwiki.com/api/appid.php?appid=${this.appId}" target="_blank" rel="noopener noreferrer"
                            title="Fixes, DRM/Denuvo & anti-cheat info on PCGamingWiki"
-                           style="font-size:11px;color:${C.txt3};text-decoration:underline;">🔧 PCGamingWiki</a>` : ''}
+                           style="font-size:11px;color:${C.txt3};text-decoration:underline;">🔧 PCGamingWiki</a>
+                        <a href="https://steamdb.info/app/${this.appId}/" target="_blank" rel="noopener noreferrer"
+                           title="Price history, player counts & update history on SteamDB"
+                           style="font-size:11px;color:${C.txt3};text-decoration:underline;">📊 SteamDB</a>` : ''}
                         <a id="se-wrong" href="#" title="Not the right game? Enter the correct Steam URL"
                            style="font-size:11px;color:${C.txt3};text-decoration:underline;cursor:pointer;">Wrong game?</a>
                     </span>
@@ -1002,20 +1087,27 @@
             try {
                 if (this._cachedRating && this._cachedReviews) {
                     this._reviews = this._cachedReviews;
+                    this._reviewsCursor = null; // a cached first page has no cursor; "Load more" refetches
                     this._renderRating(this._cachedRating);
                     resolve?.();
                     this._cachedRating = null;
                     this._cachedReviews = null;
                     return;
                 }
+                const recentP = API.recentReviews(id).catch(() => null); // in parallel; optional
                 const data = await API.reviews(id, CONFIG.MAX_COMMENTS);
                 if (gen !== this._gen) return;
                 this._reviews = data.reviews || [];
+                this._reviewsCursor = data.cursor || null;
                 const qs = data.query_summary;
                 if (qs) {
                     this._renderRating(qs);
+                    resolve?.(); // the tabs needn't wait for the recent line
+                    const recent = await recentP;
+                    if (gen !== this._gen) return;
+                    if (recent) this._renderRecentVerdict(recent);
                     // Stash for the single cache write performed by _load() at the end.
-                    this._ratingForCache  = qs;
+                    this._ratingForCache  = recent ? { ...qs, recent } : qs;
                     this._reviewsForCache = this._reviews;
                 } else {
                     this._ratingUnavailable(); // e.g. a nonexistent app id: no summary at all
@@ -1046,14 +1138,25 @@
                 <span style="color:#ffd700;letter-spacing:1px;">${Utils.ratingStars(qs.review_score_desc)}</span>
                 <span style="color:${col};font-weight:700;">${Utils.escHtml(qs.review_score_desc)}</span>
                 <span style="color:${C.txt3};">${qs.total_reviews.toLocaleString()} reviews · ${pct}%</span>
+                <span id="se-recent-slot"></span>
                 <span id="se-metacritic-slot"></span>
             `;
+            if (qs.recent) this._renderRecentVerdict(qs.recent);
             barEl.innerHTML = `
                 <div style="height:4px;background:${C.bg2};border-radius:2px;overflow:hidden;">
                     <div style="height:100%;width:${pct}%;background:${col};
                                 border-radius:2px;transition:width 1s ease;"></div>
                 </div>
             `;
+        }
+        // Steam's "Recent Reviews" verdict; hidden under 10 reviews in the last 30 days, as on the store.
+        _renderRecentVerdict(recent) {
+            const slot = this.body.querySelector('#se-recent-slot');
+            const v = Fmt.verdict(recent.pos, recent.total);
+            if (!slot || !v) return;
+            slot.title = `${v.pct}% of the ${recent.total.toLocaleString()} user reviews in the last 30 days are positive (all languages, Steam purchasers)`;
+            slot.style.cursor = 'help';
+            slot.innerHTML = `<span style="color:${C.txt3};">Recent:</span> <span style="color:${Utils.ratingColor(v.desc)};font-weight:700;">${v.desc}</span> <span style="color:${C.txt3};">${v.pct}%</span>`;
         }
         // ── Metacritic badge ────────────────────────────────────────────────
         _renderMetacritic(mc) {
@@ -1184,13 +1287,13 @@
                 const map = { platinum: '#dfe6ee', gold: '#cfb53b', silver: '#9aa4ad', bronze: '#cd7f32', borked: C.red, native: C.green, pending: C.txt3 };
                 const col = map[t.tier] || C.txt2;
                 const label = t.tier.charAt(0).toUpperCase() + t.tier.slice(1);
-                pills.push(`<span class="se-genre-pill" title="ProtonDB community rating${t.total ? ` · ${t.total} reports` : ''}" style="border-color:${col};color:${col};">🐧 Proton: ${label}</span>`);
+                pills.push(`<a class="se-genre-pill" href="https://www.protondb.com/app/${this.appId}" target="_blank" rel="noopener noreferrer" title="ProtonDB community rating${t.total ? ` · ${t.total} reports` : ''} · open the reports on ProtonDB" style="border-color:${col};color:${col};">🐧 Proton: ${Utils.escHtml(label)} ↗</a>`);
             }
             if (compat.deck) {
                 const dmap = { 1: ['Unsupported', C.red], 2: ['Playable', C.yellow], 3: ['Verified', C.green] };
                 if (dmap[compat.deck]) {
                     const [txt, col] = dmap[compat.deck];
-                    pills.push(`<span class="se-genre-pill" title="Steam Deck compatibility (Valve)" style="border-color:${col};color:${col};">🎮 Deck: ${txt}</span>`);
+                    pills.push(`<a class="se-genre-pill" href="https://store.steampowered.com/app/${this.appId}/" target="_blank" rel="noopener noreferrer" title="Steam Deck compatibility (Valve) · the store page lists Valve's test results" style="border-color:${col};color:${col};">🎮 Deck: ${txt} ↗</a>`);
                 }
             }
             if (!pills.length) return;
@@ -1234,9 +1337,10 @@
                     d = entry.data;
                     // Page assets or a search hit can belong to a DLC/soundtrack; show the base game
                     // instead, unless the user deliberately picked it.
-                    if ((d.type === 'dlc' || d.type === 'music') && /^\d+$/.test(d.fullgame?.appid) && String(d.fullgame.appid) !== String(id) && !this._manual) {
+                    const baseId = Resolver.baseAppId(d);
+                    if (baseId && baseId !== String(id) && !this._manual) {
                         if (gen !== this._gen) return;
-                        Utils.setCache(this.path, { steamUrl: `https://store.steampowered.com/app/${d.fullgame.appid}/` });
+                        Utils.setCache(this.path, { steamUrl: `https://store.steampowered.com/app/${baseId}/` });
                         this._load();
                         return;
                     }
@@ -1248,7 +1352,7 @@
                 this._renderInfoBar(d);
                 this._renderBlurb(d);
                 const movies = d.movies || [];
-                const shots  = (d.screenshots || []).slice(0, CONFIG.MAX_SCREENSHOTS);
+                const shots  = d.screenshots || []; // all of them: the grid shows a preview, the lightbox steps through every one
                 this._screenshotUrls = shots.map(s => s.path_full);
                 await this._reviewsReady;
                 if (gen !== this._gen) return;
@@ -1259,7 +1363,7 @@
                 const tabs = [
                     movies.length && { id: 'se-trailers',    label: `🎬 Trailers (${movies.length})` },
                     shots.length  && { id: 'se-screenshots', label: `📸 Screenshots (${shots.length})` },
-                    revs.length   && { id: 'se-reviews',     label: `💬 Reviews (${revs.length})` },
+                    revs.length   && { id: 'se-reviews',     label: `💬 Reviews` }, // no count: "Load more" grows the list
                     sysReq        && { id: 'se-sysreq',      label: `🖥 System Reqs` }
                 ].filter(Boolean);
                 if (!tabs.length) {
@@ -1309,7 +1413,7 @@
                     const panel = this._panel('se-trailers', activeId === 'se-trailers');
                     if (activeId === 'se-trailers') activePanel = panel;
                     const grid  = document.createElement('div');
-                    grid.style.cssText = 'display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:10px;';
+                    grid.className = 'se-grid';
                     movies.forEach((m, i) => {
                         const card = document.createElement('div');
                         card.className = 'se-img-card';
@@ -1344,7 +1448,7 @@
                         this._activatable(card, `Play trailer: ${m.name || `Trailer ${i + 1}`}`);
                         grid.appendChild(card);
                     });
-                    panel.appendChild(grid);
+                    this._collapsibleGrid(panel, grid, CONFIG.PREVIEW_TRAILERS, 'trailers');
                     wrap.appendChild(panel);
                 }
                 // ── Screenshots ──
@@ -1352,19 +1456,19 @@
                     const panel = this._panel('se-screenshots', activeId === 'se-screenshots');
                     if (activeId === 'se-screenshots') activePanel = panel;
                     const grid  = document.createElement('div');
-                    grid.style.cssText = 'display:grid;grid-template-columns:repeat(auto-fill,minmax(165px,1fr));gap:8px;';
+                    grid.className = 'se-grid';
                     shots.forEach((s, idx) => {
                         const card = document.createElement('div');
                         card.className = 'se-img-card';
                         card.innerHTML = `
                             <img src="${Utils.escHtml(s.path_thumbnail)}" loading="lazy" alt="Screenshot"
-                                 style="width:100%;height:105px;object-fit:cover;display:block;">
+                                 style="width:100%;aspect-ratio:16/9;object-fit:cover;display:block;">
                         `;
                         card.onclick = () => this._showLightbox(idx);
                         this._activatable(card, `Open screenshot ${idx + 1}`);
                         grid.appendChild(card);
                     });
-                    panel.appendChild(grid);
+                    this._collapsibleGrid(panel, grid, CONFIG.PREVIEW_SHOTS, 'screenshots');
                     wrap.appendChild(panel);
                 }
                 // ── Most Helpful Reviews ──
@@ -1403,16 +1507,56 @@
             chipRow.style.cssText = `display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:8px;
                 position:sticky;top:0;background:${C.bg1};padding-bottom:6px;z-index:1;`;
             const list = document.createElement('div');
+            const moreBtn = document.createElement('button');
+            moreBtn.className = 'se-tab';
+            moreBtn.style.marginTop = '2px';
             // Chips can be clicked faster than Steam answers: only the newest request may render.
-            let seq = 0;
+            // `seq` also voids a "Load more" still in flight when a chip changes the list.
+            let seq = 0, cursor = null, shown = new Set();
+            const append = (reviews, requested) => {
+                const fresh = reviews.filter(r => !shown.has(r.recommendationid)); // a cursor page may overlap
+                fresh.forEach(r => { shown.add(r.recommendationid); list.appendChild(this._buildReviewEl(r)); });
+                moreBtn.textContent = 'Load more reviews ▾';
+                moreBtn.style.display = reviews.length >= requested && fresh.length ? '' : 'none';
+            };
+            const reset = (reviews, nextCursor) => {
+                list.innerHTML = '';
+                shown = new Set();
+                cursor = nextCursor || null;
+                if (!reviews.length) {
+                    list.innerHTML = `<span style="color:${C.txt3};font-size:12px;">No reviews match this filter.</span>`;
+                    moreBtn.style.display = 'none';
+                    return;
+                }
+                append(reviews, CONFIG.MAX_COMMENTS);
+            };
             const load = async () => {
                 const my = ++seq;
+                moreBtn.style.display = 'none';
                 list.innerHTML = `<span class="se-spinner"></span> Loading reviews…`;
                 try {
                     const data = await API.reviews(this.appId, CONFIG.MAX_COMMENTS, state);
-                    if (my === seq && gen === this._gen) this._renderReviewList(list, data.reviews || []);
+                    if (my === seq && gen === this._gen) reset(data.reviews || [], data.cursor);
                 } catch {
                     if (my === seq && gen === this._gen) list.innerHTML = `<span style="color:${C.txt3};font-size:12px;">Could not load reviews.</span>`;
+                }
+            };
+            moreBtn.onclick = async () => {
+                const my = seq;
+                moreBtn.disabled = true;
+                moreBtn.textContent = 'Loading…';
+                // A cached first page has no cursor: refetch from the top once, then page by cursor.
+                // Extra pages are never written to the cache.
+                const n = cursor ? CONFIG.MAX_COMMENTS : Math.min(100, shown.size + CONFIG.MAX_COMMENTS);
+                try {
+                    const data = await API.reviews(this.appId, n, cursor ? { ...state, cursor } : state);
+                    if (my !== seq || gen !== this._gen) return;
+                    cursor = data.cursor || null;
+                    append(data.reviews || [], n);
+                } catch {
+                    if (my === seq && gen === this._gen) moreBtn.textContent = 'Could not load more · retry';
+                } finally {
+                    moreBtn.disabled = false;
                 }
             };
             const mkChip = (label, key, val) => {
@@ -1438,20 +1582,13 @@
                 .forEach(([l, k, v]) => chipRow.appendChild(mkChip(l, k, v)));
             panel.appendChild(chipRow);
             panel.appendChild(list);
+            panel.appendChild(moreBtn);
             // The prefetched `revs` are the 'helpful' set; if the default sort differs, fetch it.
             if (state.filter === 'helpful' && state.review_type === 'all') {
-                this._renderReviewList(list, revs);
+                reset(revs, this._reviewsCursor);
             } else {
                 load();
             }
-        }
-        _renderReviewList(list, revs) {
-            list.innerHTML = '';
-            if (!revs.length) {
-                list.innerHTML = `<span style="color:${C.txt3};font-size:12px;">No reviews match this filter.</span>`;
-                return;
-            }
-            revs.forEach(rv => list.appendChild(this._buildReviewEl(rv)));
         }
         _buildReviewEl(rv) {
             const col         = rv.voted_up ? C.green : C.red;
@@ -1765,6 +1902,25 @@
             closeBtn.focus();
         }
         // ── Helpers ──────────────────────────────────────────────────────────
+        // Every tile is built (lightbox indices stay aligned); past `preview` they stay hidden
+        // until "Show all". On phones the CSS turns the grid into a swipe strip with no button.
+        _collapsibleGrid(panel, grid, preview, noun) {
+            panel.appendChild(grid);
+            const n = grid.children.length;
+            if (n <= preview) return;
+            [...grid.children].slice(preview).forEach(el => el.classList.add('se-extra'));
+            grid.classList.add('se-collapsed');
+            const btn = document.createElement('button');
+            btn.className = 'se-tab se-show-all';
+            const sync = () => {
+                const collapsed = grid.classList.contains('se-collapsed');
+                btn.textContent = collapsed ? `Show all ${n} ${noun} ▾` : 'Show fewer ▴';
+                btn.setAttribute('aria-expanded', String(!collapsed));
+            };
+            btn.onclick = () => { grid.classList.toggle('se-collapsed'); sync(); };
+            sync();
+            panel.appendChild(btn);
+        }
         _panel(id, visible) {
             const p = document.createElement('div');
             p.id = id;
@@ -1969,6 +2125,96 @@
             this._load();
         }
     }
+    // ==================== LIST-PAGE RATING CHIPS ====================
+    // A small rating chip under each post title on list pages (home, tags, search, …). It reuses
+    // what is already known (manual pick, card cache, chip store); otherwise it takes the post's
+    // own Steam asset id, checks it once (DLC → base game) and fetches only the rating summary.
+    // Chips load as posts near the viewport, two requests at a time, and stop on HTTP 429.
+    const ListChips = {
+        jobs: new Map(), queue: [], active: 0, stopped: false,
+        init() {
+            const io = new IntersectionObserver(entries => {
+                for (const e of entries) {
+                    if (!e.isIntersecting) continue;
+                    io.unobserve(e.target);
+                    this.queue.push(this.jobs.get(e.target));
+                    this._pump();
+                }
+            }, { rootMargin: '300px 0px' });
+            document.querySelectorAll('article.post').forEach(art => {
+                const job = this._job(art);
+                if (!job) return;
+                if (job.rec) this._render(job, job.rec); // already known: no request
+                else { this.jobs.set(art, job); io.observe(art); }
+            });
+        },
+        _job(art) {
+            const title = art.querySelector('.entry-title');
+            const a = title?.querySelector('a[href]');
+            if (!a) return null;
+            let path;
+            try { path = new URL(a.href, location.href).pathname; } catch { return null; }
+            if (Resolver.isNonGamePost(path, art.className)) return null;
+            const job = { title, path, id: Overrides.get(path) };
+            // The card's cache already holds the redirected (base-game) id, often with its rating.
+            const cached = Utils.getCache(path);
+            const cachedId = cached?.steamUrl && Resolver.appIdFromManualValue(cached.steamUrl);
+            if (cachedId && (!job.id || job.id === cachedId)) {
+                job.id = cachedId;
+                if (cached.ratingData?.review_score_desc) { job.rec = this._rec(cachedId, cached.ratingData); return job; }
+            }
+            const stored = ChipStore.get(path);
+            if (stored?.id && (!job.id || job.id === stored.id)) {
+                job.id = stored.id;
+                if (ChipStore.fresh(stored)) { job.rec = stored; return job; }
+            }
+            // Search result pages show excerpts without assets, so only known posts get a chip there.
+            if (!job.id) job.assetId = Resolver.appIdFromHtml(art.querySelector('.entry-content')?.innerHTML || '');
+            return job.id || job.assetId ? job : null;
+        },
+        _rec(id, qs) {
+            const pct = qs.total_reviews > 0 ? Math.round(qs.total_positive / qs.total_reviews * 100) : 0;
+            return { id: String(id), desc: qs.review_score_desc, pct, n: qs.total_reviews || 0, ts: Date.now() };
+        },
+        _pump() {
+            while (!this.stopped && this.active < 2 && this.queue.length) {
+                const job = this.queue.shift();
+                this.active++;
+                this._run(job)
+                    .catch(e => {
+                        if (/HTTP 429/.test(e.message)) this.stopped = true; // rate-limited: leave Steam alone
+                        console.warn('[SE] chip:', e.message);
+                    })
+                    .finally(() => { this.active--; this._pump(); });
+            }
+        },
+        async _run(job) {
+            let id = job.id;
+            if (!id) {
+                const d = await API.appBasics(job.assetId);
+                if (!d) return; // not a public app
+                id = Resolver.baseAppId(d) || String(job.assetId);
+            }
+            const qs = (await API.reviews(id, 1)).query_summary;
+            // Even without a rating, keep the id so the details check never repeats.
+            const rec = qs ? this._rec(id, qs) : { id: String(id), ts: Date.now() };
+            ChipStore.set(job.path, rec);
+            if (qs) this._render(job, rec);
+        },
+        _render(job, rec) {
+            if (!Fmt.STARS[rec.desc]) return; // "3 user reviews": too few for a verdict
+            const chip = document.createElement('a');
+            chip.className = `se-chip se-chip--${Utils.ratingTone(rec.desc)}`;
+            chip.href = `https://store.steampowered.com/app/${rec.id}/`;
+            chip.target = '_blank';
+            chip.rel = 'noopener noreferrer';
+            chip.title = `Steam: ${rec.desc} · ${rec.pct}% of ${Number(rec.n).toLocaleString()} reviews`;
+            chip.innerHTML = `<span class="se-chip-stars">${Fmt.ratingStars(rec.desc)}</span>${Number(rec.pct)}%`;
+            const meta = job.title.nextElementSibling;
+            if (meta?.classList.contains('entry-meta')) meta.prepend(chip);
+            else job.title.after(chip);
+        }
+    };
     // ==================== PURGE MENU ====================
     GM_registerMenuCommand('🗑️ Purge Steam Enhancer Cache', () => {
         let count = 0;
@@ -1979,6 +2225,7 @@
         }
         keysToRemove.forEach(k => { localStorage.removeItem(k); count++; });
         localStorage.removeItem(RECENT_KEY); // derived from the cache before v1.17; purge it too
+        localStorage.removeItem(CHIPS_KEY);
         const msg = count > 0
             ? `Purged ${count} cached entries. Reload the page to fetch fresh data.`
             : 'Cache is already empty.';
@@ -1997,6 +2244,8 @@
     if (isSinglePost) {
         activeCard = new SteamCard();
         activeCard.init();
+    } else if (Settings.get('showListChips')) {
+        ListChips.init();
     }
     // ── Auto-theme: re-detect when the host page changes its body class.
     //    Coalesce bursts of mutations into one check per animation frame to
@@ -2006,10 +2255,12 @@
         if (themeRaf) return;
         themeRaf = requestAnimationFrame(() => {
             themeRaf = 0;
-            if (!activeCard || getThemePref() !== 'auto') return;
+            if (getThemePref() !== 'auto') return;
             const next = detectTheme();
             const cur  = (C === LIGHT) ? 'light' : 'dark';
-            if (next !== cur) activeCard._applyTheme();
+            if (next === cur) return;
+            if (activeCard) activeCard._applyTheme();
+            else { C = next === 'light' ? LIGHT : DARK; injectStyles(); } // list pages: chips recolor via CSS
         });
     }).observe(document.body, { attributes: true, attributeFilter: ['class'] });
 })();

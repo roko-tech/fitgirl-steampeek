@@ -122,6 +122,26 @@ test('ratingStars: exact verdicts, not substring hits', () => {
     assert.equal(Fmt.ratingStars('Overwhelmingly Negative'), '☆☆☆☆☆');
     assert.equal(Fmt.ratingStars('3 user reviews'), '☆☆☆☆☆');
 });
+test('verdict: Steam store thresholds by share and volume', () => {
+    assert.deepEqual(Fmt.verdict(1119, 1169), { desc: 'Overwhelmingly Positive', pct: 95 }); // live: Hades, 30 days
+    assert.deepEqual(Fmt.verdict(480, 493), { desc: 'Very Positive', pct: 97 });             // 95%+ but under 500
+    assert.equal(Fmt.verdict(45, 49).desc, 'Positive');                                       // 80%+ under 50
+    assert.equal(Fmt.verdict(75, 100).desc, 'Mostly Positive');
+    assert.equal(Fmt.verdict(40, 100).desc, 'Mixed');
+    assert.equal(Fmt.verdict(39, 100).desc, 'Mostly Negative');
+    assert.equal(Fmt.verdict(5, 40).desc, 'Negative');
+    assert.equal(Fmt.verdict(5, 100).desc, 'Very Negative');
+    assert.equal(Fmt.verdict(50, 1000).desc, 'Overwhelmingly Negative');
+});
+test('verdict: the share is floored, as the store shows it', () => {
+    assert.deepEqual(Fmt.verdict(316, 333), { desc: 'Very Positive', pct: 94 }); // live: 94.9% reads "94%"
+    assert.equal(Fmt.verdict(799, 1000).desc, 'Mostly Positive');                // 79.9% is not 80%
+});
+test('verdict: under 10 reviews (or missing counts) gives no verdict', () => {
+    assert.equal(Fmt.verdict(9, 9), null);
+    assert.equal(Fmt.verdict(undefined, 50), null);
+    assert.equal(Fmt.verdict(5, undefined), null);
+});
 test('bbcodeToText: strips Steam tags, keeps other brackets, collapses whitespace', () => {
     assert.equal(Fmt.bbcodeToText('[h1]Score[/h1]\n[b]9[/b] [10/10] [1]'), 'Score 9 [10/10] [1]');
     assert.equal(Fmt.bbcodeToText('[list][*]fast[*]fun[/list]'), '• fast • fun');
@@ -139,6 +159,18 @@ test('bbcodeToHtml: escapes first, then emits only fixed tags', () => {
 test('pickSearchResult: empty or missing items yield null', () => {
     assert.equal(Resolver.pickSearchResult([], 'x'), null);
     assert.equal(Resolver.pickSearchResult(undefined, 'x'), null);
+});
+
+// ── baseAppId ────────────────────────────────────────────────────────────
+test('baseAppId: a DLC or soundtrack maps to its base game (live: ETS2 Iberia)', () => {
+    assert.equal(Resolver.baseAppId({ type: 'dlc', steam_appid: 1209460, fullgame: { appid: '227300', name: 'Euro Truck Simulator 2' } }), '227300');
+    assert.equal(Resolver.baseAppId({ type: 'music', steam_appid: 1229320, fullgame: { appid: '292030' } }), '292030');
+});
+test('baseAppId: a game, a self-reference or a malformed parent yields null', () => {
+    assert.equal(Resolver.baseAppId({ type: 'game', steam_appid: 1145360 }), null);
+    assert.equal(Resolver.baseAppId({ type: 'dlc', steam_appid: 5, fullgame: { appid: '5' } }), null);
+    assert.equal(Resolver.baseAppId({ type: 'dlc', steam_appid: 5, fullgame: { appid: 'x1' } }), null);
+    assert.equal(Resolver.baseAppId(null), null);
 });
 
 // ── appIdFromManualValue ─────────────────────────────────────────────────
