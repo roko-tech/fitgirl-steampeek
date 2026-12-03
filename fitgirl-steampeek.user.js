@@ -304,7 +304,14 @@
     const ChipStore = {
         all() { try { return JSON.parse(localStorage.getItem(CHIPS_KEY)) || {}; } catch { return {}; } },
         get(path) { return this.all()[path] || null; },
-        fresh(rec) { return !!rec?.desc && Date.now() - (rec.ts || 0) < CONFIG.CHIP_TTL_HOURS * 3600e3; },
+        // Fresh = a rating, or a known "no chip" (not public / no reviews), younger than the TTL.
+        fresh(rec) { return !!(rec?.desc || rec?.none) && Date.now() - (rec.ts || 0) < CONFIG.CHIP_TTL_HOURS * 3600e3; },
+        remove(path) {
+            const o = this.all();
+            if (!(path in o)) return;
+            delete o[path];
+            try { localStorage.setItem(CHIPS_KEY, JSON.stringify(o)); } catch {}
+        },
         set(path, rec) {
             const o = this.all();
             o[path] = rec;
@@ -417,7 +424,7 @@
             #se-card .se-grid.se-collapsed > .se-extra { display: none; }
             #se-card .se-show-all { margin-top: 8px; }
             #se-card a.se-genre-pill { text-decoration: none; cursor: pointer; }
-            #se-card a.se-genre-pill:hover { background: ${C.bg1}; }
+            #se-card a.se-genre-pill:hover { background: ${C.border}; }
             /* List-page rating chips sit in the host's .entry-meta, outside #se-card, so the
                host's link/meta rules (uppercase, gray, underline) are overridden explicitly. */
             a.se-chip {
@@ -634,7 +641,11 @@
         async recentReviews(id) {
             const count = async type => {
                 const r = await this.req({ method: 'GET', url: `https://api.steampowered.com/IUserReviewsService/GetAppReviews/v1/?appid=${id}&filter=0&day_range=30&review_type=${type}&purchase_type=0&languages%5B0%5D=all&num_per_page=1` });
-                return JSON.parse(r.responseText).response?.total_matching;
+                const res = JSON.parse(r.responseText).response;
+                // With none in 30 days Steam silently widens the window (90 days, then all-time)
+                // and reports it in day_range_used: a widened count means 0 recent reviews.
+                if (!Number.isFinite(res?.total_matching)) return undefined;
+                return res.day_range_used === 30 ? res.total_matching : 0;
             };
             const [total, pos] = await Promise.all([count(0), count(1)]);
             return Number.isFinite(total) && Number.isFinite(pos) ? { total, pos } : null;
@@ -846,7 +857,7 @@
         _onSettingChange(s, val) {
             if (s.proxy) { setThemePref(val); this._settingsOpen = true; this._applyTheme(); return; }
             Settings.set(s.key, val);
-            if (s.key === 'collapseByDefault') return; // applies on the next page load
+            if (s.key === 'collapseByDefault' || s.key === 'showListChips') return; // applies on the next page load
             this._load(); // re-render body from cache with the new gates (panel stays open)
         }
         _setBody(html) { this.body.innerHTML = html; }
@@ -1086,12 +1097,20 @@
             const resolve = this._reviewsResolve;
             try {
                 if (this._cachedRating && this._cachedReviews) {
+                    const cr = this._cachedRating;
                     this._reviews = this._cachedReviews;
                     this._reviewsCursor = null; // a cached first page has no cursor; "Load more" refetches
-                    this._renderRating(this._cachedRating);
+                    this._renderRating(cr);
                     resolve?.();
                     this._cachedRating = null;
                     this._cachedReviews = null;
+                    // No `recent` key means its fetch failed when this was cached: fill it in now.
+                    if (!('recent' in cr)) {
+                        const recent = await API.recentReviews(id).catch(() => null);
+                        if (gen !== this._gen || !recent) return;
+                        this._renderRecentVerdict(recent);
+                        this._ratingForCache = { ...cr, recent };
+                    }
                     return;
                 }
                 const recentP = API.recentReviews(id).catch(() => null); // in parallel; optional
@@ -1287,7 +1306,7 @@
                 const map = { platinum: '#dfe6ee', gold: '#cfb53b', silver: '#9aa4ad', bronze: '#cd7f32', borked: C.red, native: C.green, pending: C.txt3 };
                 const col = map[t.tier] || C.txt2;
                 const label = t.tier.charAt(0).toUpperCase() + t.tier.slice(1);
-                pills.push(`<a class="se-genre-pill" href="https://www.protondb.com/app/${this.appId}" target="_blank" rel="noopener noreferrer" title="ProtonDB community rating${t.total ? ` · ${t.total} reports` : ''} · open the reports on ProtonDB" style="border-color:${col};color:${col};">🐧 Proton: ${Utils.escHtml(label)} ↗</a>`);
+                pills.push(`<a class="se-genre-pill" href="https://www.protondb.com/app/${this.appId}" target="_blank" rel="noopener noreferrer" title="ProtonDB community rating${Number(t.total) ? ` · ${Number(t.total)} reports` : ''} · open the reports on ProtonDB" style="border-color:${col};color:${col};">🐧 Proton: ${Utils.escHtml(label)} ↗</a>`);
             }
             if (compat.deck) {
                 const dmap = { 1: ['Unsupported', C.red], 2: ['Playable', C.yellow], 3: ['Verified', C.green] };
@@ -1344,6 +1363,7 @@
                         this._load();
                         return;
                     }
+                    if (gen !== this._gen) return; // before the stash: a newer load owns the cache entry
                     this._detailsForCache = d;
                 }
                 if (gen !== this._gen) return;
@@ -1523,6 +1543,7 @@
                 list.innerHTML = '';
                 shown = new Set();
                 cursor = nextCursor || null;
+                moreBtn.disabled = false;
                 if (!reviews.length) {
                     list.innerHTML = `<span style="color:${C.txt3};font-size:12px;">No reviews match this filter.</span>`;
                     moreBtn.style.display = 'none';
@@ -1556,7 +1577,7 @@
                 } catch {
                     if (my === seq && gen === this._gen) moreBtn.textContent = 'Could not load more · retry';
                 } finally {
-                    moreBtn.disabled = false;
+                    if (my === seq) moreBtn.disabled = false; // else reset() already re-enabled it
                 }
             };
             const mkChip = (label, key, val) => {
@@ -1999,6 +2020,7 @@
         _applyAppId(id) { // null = drop the pick and auto-detect again
             Overrides.set(this.path, id);
             Utils.clearCache(this.path);
+            ChipStore.remove(this.path); // else a list chip could bring back a forgotten pick
             this._reviews = null;
             this._cachedRating    = null;
             this._cachedReviews   = null;
@@ -2137,7 +2159,9 @@
                 for (const e of entries) {
                     if (!e.isIntersecting) continue;
                     io.unobserve(e.target);
-                    this.queue.push(this.jobs.get(e.target));
+                    const job = this.jobs.get(e.target);
+                    if (!this.jobs.delete(e.target)) continue; // one batch can report a post twice
+                    this.queue.push(job);
                     this._pump();
                 }
             }, { rootMargin: '300px 0px' });
@@ -2158,12 +2182,14 @@
             const job = { title, path, id: Overrides.get(path) };
             // The card's cache already holds the redirected (base-game) id, often with its rating.
             const cached = Utils.getCache(path);
-            const cachedId = cached?.steamUrl && Resolver.appIdFromManualValue(cached.steamUrl);
+            const done = cached?.detailsData || cached?.ratingData; // a bare steamUrl may still be a DLC
+            const cachedId = done && cached.steamUrl && Resolver.appIdFromManualValue(cached.steamUrl);
             if (cachedId && (!job.id || job.id === cachedId)) {
                 job.id = cachedId;
                 if (cached.ratingData?.review_score_desc) { job.rec = this._rec(cachedId, cached.ratingData); return job; }
             }
             const stored = ChipStore.get(path);
+            if (stored && !stored.id && !job.id && ChipStore.fresh(stored)) return null; // known: not a public app
             if (stored?.id && (!job.id || job.id === stored.id)) {
                 job.id = stored.id;
                 if (ChipStore.fresh(stored)) { job.rec = stored; return job; }
@@ -2192,17 +2218,17 @@
             let id = job.id;
             if (!id) {
                 const d = await API.appBasics(job.assetId);
-                if (!d) return; // not a public app
+                if (!d) { ChipStore.set(job.path, { none: true, ts: Date.now() }); return; } // not a public app
                 id = Resolver.baseAppId(d) || String(job.assetId);
+                ChipStore.set(job.path, { id, ts: 0 }); // keep the id even if the reviews call fails
             }
             const qs = (await API.reviews(id, 1)).query_summary;
-            // Even without a rating, keep the id so the details check never repeats.
-            const rec = qs ? this._rec(id, qs) : { id: String(id), ts: Date.now() };
+            const rec = qs ? this._rec(id, qs) : { id: String(id), none: true, ts: Date.now() };
             ChipStore.set(job.path, rec);
-            if (qs) this._render(job, rec);
+            this._render(job, rec);
         },
         _render(job, rec) {
-            if (!Fmt.STARS[rec.desc]) return; // "3 user reviews": too few for a verdict
+            if (!Fmt.STARS[rec.desc]) return; // no reviews, or "3 user reviews": too few for a verdict
             const chip = document.createElement('a');
             chip.className = `se-chip se-chip--${Utils.ratingTone(rec.desc)}`;
             chip.href = `https://store.steampowered.com/app/${rec.id}/`;
